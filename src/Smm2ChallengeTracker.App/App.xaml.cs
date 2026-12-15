@@ -1,6 +1,7 @@
 using System.IO;
 using System.Windows;
 using Smm2ChallengeTracker.App.Services;
+using TrackerWindow = Smm2ChallengeTracker.App.MainWindow;
 
 namespace Smm2ChallengeTracker.App;
 
@@ -57,8 +58,9 @@ public partial class App : Application
         try
         {
             var isolatedWindowCheck = GetArgumentValue(e.Args, "--data-dir") is not null &&
-                (e.Args.Contains("--course-ui-test") || e.Args.Contains("--verify-window-close"));
-            var window = new MainWindow(isolatedWindowCheck);
+                (e.Args.Contains("--course-ui-test", StringComparer.OrdinalIgnoreCase) ||
+                 e.Args.Contains("--verify-window-close", StringComparer.OrdinalIgnoreCase));
+            var window = isolatedWindowCheck ? TrackerWindow.CreateVerificationWindow() : new TrackerWindow();
             window.Show();
             if (e.Args.Contains("--course-ui-test", StringComparer.OrdinalIgnoreCase) &&
                 GetArgumentValue(e.Args, "--data-dir") is not null)

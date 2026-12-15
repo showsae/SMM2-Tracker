@@ -9,10 +9,37 @@ public partial class MainWindow : Window
 {
     private readonly OverlayServer _overlayServer;
 
-    public MainWindow(bool useTestPort = false)
+    private void ResizeNavigation(object sender, SizeChangedEventArgs e)
+    {
+        if (e.WidthChanged) UpdateNavigation();
+    }
+
+    private void UpdateNavigation()
+    {
+        var compact = EditorHost.Visibility == Visibility.Visible || ActualWidth < 1040;
+        Navigation.Width = compact ? 64 : 178;
+        Navigation.Padding = new Thickness(compact ? 10 : 14, 24, compact ? 10 : 14, 24);
+        AppName.Text = compact ? "SMM2" : "SMM2 Tracker";
+        AppName.FontSize = compact ? 12 : 16;
+        Brand.Width = compact ? 44 : double.NaN;
+        Brand.Margin = new Thickness(compact ? 0 : 12, 0, 0, 20);
+        // The game page has its own capture controls and status.
+        var elsewhere = GamePanel.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
+        SidebarCaptureButton.Visibility = elsewhere;
+        UpdateSidebarAction();
+        SidebarDetails.Visibility = compact ? Visibility.Collapsed : elsewhere;
+        CompactCapture.Visibility = compact ? elsewhere : Visibility.Collapsed;
+    }
+
+    public MainWindow() : this(false, new WindowsObsPasswords()) { }
+
+    internal MainWindow(bool useTestPort, IObsPasswordStore passwords)
     {
         InitializeComponent();
-        InitializeCourseTracking();
+        SizeChanged += ResizeNavigation;
+        _passwords = passwords;
+        InitializeCourseTracking(isolated: useTestPort);
+        BindObsPasswords();
         int port = 3892;
         var oldSettings = Path.Combine(App.DataDirectory, "state.json");
         if (File.Exists(oldSettings))
@@ -24,8 +51,9 @@ public partial class MainWindow : Window
             }
             catch (JsonException) { }
         }
-        _overlayServer = new OverlayServer(_courseTracking.Snapshot, useTestPort ? 0 : port);
+        _overlayServer = new OverlayServer(_courseTracking.OverlaySnapshot, useTestPort ? 0 : port);
         _overlayServer.Start();
+        DeathIcon.Source = OverlayAssets.DeathIcon;
         Closed += (_, _) => _overlayServer.Dispose();
         RenderCourseState();
     }

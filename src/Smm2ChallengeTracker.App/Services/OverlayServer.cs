@@ -11,9 +11,10 @@ namespace Smm2ChallengeTracker.App.Services;
 public sealed class OverlayServer : IDisposable
 {
     private const int MaxRequestBytes = 1024 * 1024;
-    private static readonly string OverlayFontBase64 = LoadOverlayFont();
-    private static readonly string CombinedPageHtml = LoadEmbeddedWebPage("course-combined.html")
-        .Replace("__METRIC_DOCUMENT__", JsonSerializer.Serialize(LoadCoursePage()));
+    private static readonly Lazy<ResponseData> Noto = new(() => Font("NotoSansKR-Bold.ttf", "font/ttf"));
+    private static readonly Lazy<ResponseData> Pretendard = new(() => Font("Pretendard-Bold.woff2", "font/woff2"));
+    private static readonly ResponseData CombinedPage = ResponseData.Html(
+        LoadEmbeddedWebPage("course-combined.html").Replace("__METRIC_DOCUMENT__", JsonSerializer.Serialize(LoadCoursePage())));
     private readonly Func<object> _courseStateProvider;
     private readonly JsonSerializerOptions _jsonOptions = new() { Converters = { new JsonStringEnumConverter() } };
     private TcpListener? _listener;
@@ -29,11 +30,13 @@ public sealed class OverlayServer : IDisposable
             return;
         }
 
+        var listener = new TcpListener(IPAddress.Loopback, Port);
+        listener.Start();
+        Port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        _listener = listener;
         _cts = new CancellationTokenSource();
-        _listener = new TcpListener(IPAddress.Loopback, Port);
-        _listener.Start();
-        Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
-        _ = Task.Run(() => ListenLoopAsync(_cts.Token));
+        var token = _cts.Token;
+        _ = Task.Run(() => ListenLoopAsync(listener, token));
     }
 
     public void Stop()
@@ -41,94 +44,83 @@ public sealed class OverlayServer : IDisposable
         _cts?.Cancel();
         _listener?.Stop();
         _listener = null;
+        _cts?.Dispose();
+        _cts = null;
     }
 
-    private async Task ListenLoopAsync(CancellationToken cancellationToken)
+    private async Task ListenLoopAsync(TcpListener listener, CancellationToken token)
     {
-        while (!cancellationToken.IsCancellationRequested)
+        while (!token.IsCancellationRequested)
         {
             try
             {
-                var client = await _listener!.AcceptTcpClientAsync(cancellationToken);
-                _ = Task.Run(() => HandleClientAsync(client, cancellationToken), cancellationToken);
+                var client = await listener.AcceptTcpClientAsync(token);
+                // The handler owns the client even if Stop runs before it starts.
+                _ = Task.Run(() => HandleClientAsync(client, token));
             }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
-            catch (ObjectDisposedException)
-            {
-                break;
-            }
-            catch (SocketException)
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or SocketException)
             {
                 break;
             }
         }
     }
 
-    private async Task HandleClientAsync(TcpClient client, CancellationToken cancellationToken)
+    private async Task HandleClientAsync(TcpClient client, CancellationToken token)
     {
         using (client)
+        using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(token))
         {
-            var stream = client.GetStream();
+            timeout.CancelAfter(TimeSpan.FromSeconds(5));
             try
             {
-                var request = await ReadRequestAsync(stream, cancellationToken);
-                if (request is null)
+                var stream = client.GetStream();
+                var request = await ReadRequestAsync(stream, timeout.Token);
+                ResponseData response;
+                try
                 {
-                    await WriteResponseAsync(stream, 400, "{\"error\":\"bad request\"}", "application/json; charset=utf-8", cancellationToken);
-                    return;
+                    response = request == null
+                        ? ResponseData.Json(400, """{"error":"bad request"}""")
+                        : HandleRequest(request);
                 }
-
-                var response = HandleRequest(request);
-                await WriteResponseAsync(stream, response.StatusCode, response.Body, response.ContentType, cancellationToken);
+                catch (Exception)
+                {
+                    response = ResponseData.Json(500, """{"error":"overlay unavailable"}""");
+                }
+                await WriteResponseAsync(stream, response, timeout.Token);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is IOException or OperationCanceledException or
+                SocketException or InvalidOperationException)
             {
-                var body = JsonSerializer.Serialize(new { error = ex.Message }, _jsonOptions);
-                await WriteResponseAsync(stream, 500, body, "application/json; charset=utf-8", cancellationToken);
+                // The browser may close or reload the source before the response finishes.
             }
         }
     }
 
-    private ResponseData HandleRequest(RequestData request)
+    // Only explicitly embedded assets can be served. No filesystem paths come from the request.
+    private ResponseData HandleRequest(RequestData request) => (request.Method, request.Path) switch
     {
-        if (request.Method == "GET" && request.Path == "/course-combined.html") return ResponseData.Html(CombinedPageHtml);
-        if (request.Method == "GET" && request.Path == "/api/course-state") return ResponseData.Json(200, JsonSerializer.Serialize(_courseStateProvider(), _jsonOptions));
-        return ResponseData.Json(404, "{\"error\":\"not found\"}");
-    }
+        ("GET", "/course-combined.html") => CombinedPage,
+        ("GET", "/fonts/NotoSansKR-Bold.ttf") => Noto.Value,
+        ("GET", "/fonts/Pretendard-Bold.woff2") => Pretendard.Value,
+        ("GET", "/api/course-state") => ResponseData.Json(200, JsonSerializer.Serialize(_courseStateProvider(), _jsonOptions)),
+        _ => ResponseData.Json(404, "{\"error\":\"not found\"}")
+    };
 
-    private static string LoadOverlayFont()
+    private static ResponseData Font(string asset, string type)
     {
-        using var font = typeof(OverlayServer).Assembly.GetManifestResourceStream("Smm2ChallengeTracker.App.Assets.NotoSansKR-Bold.ttf")
+        using var font = typeof(OverlayServer).Assembly.GetManifestResourceStream("Smm2ChallengeTracker.App.Assets." + asset)
             ?? throw new InvalidOperationException("오버레이 글꼴이 없습니다.");
-        using var bytes = new MemoryStream(); font.CopyTo(bytes);
-        return Convert.ToBase64String(bytes.ToArray());
-    }
-
-    private static Stream OpenMarioSprite() =>
-        typeof(OverlayServer).Assembly.GetManifestResourceStream("Smm2ChallengeTracker.App.Assets.mario-death-cutout.png")
-            ?? throw new InvalidOperationException("사망 아이콘이 없습니다.");
-
-    internal static System.Windows.Media.Imaging.BitmapSource LoadMarioSprite()
-    {
-        using var stream = OpenMarioSprite();
-        var frame = System.Windows.Media.Imaging.BitmapFrame.Create(stream,
-            System.Windows.Media.Imaging.BitmapCreateOptions.PreservePixelFormat,
-            System.Windows.Media.Imaging.BitmapCacheOption.OnLoad);
-        // Exclude the one-dot canvas margin so the ink aligns with the counter.
-        var ink = new System.Windows.Media.Imaging.CroppedBitmap(frame, new System.Windows.Int32Rect(1, 1, 14, 14));
-        ink.Freeze();
-        return ink;
+        using var bytes = new MemoryStream();
+        font.CopyTo(bytes);
+        return new ResponseData(200, bytes.ToArray(), type, "private, max-age=86400");
     }
 
     private static string LoadCoursePage()
     {
-        using var stream = OpenMarioSprite();
+        using var stream = OverlayAssets.OpenMarioSprite();
         using var sprite = new MemoryStream();
         stream.CopyTo(sprite);
-        return LoadEmbeddedWebPage("course-overlay.html").Replace("__OVERLAY_FONT__", OverlayFontBase64)
+        return LoadEmbeddedWebPage("course-overlay.html")
             .Replace("__MARIO_DEATH__", Convert.ToBase64String(sprite.ToArray()));
     }
 
@@ -146,40 +138,22 @@ public sealed class OverlayServer : IDisposable
         var buffer = new byte[8192];
         var bytes = new List<byte>();
         var headerEnd = -1;
-        var contentLength = 0;
-
         while (bytes.Count < MaxRequestBytes)
         {
             var read = await stream.ReadAsync(buffer, cancellationToken);
-            if (read == 0)
-            {
-                break;
-            }
+            if (read == 0) return null;
 
+            // Only GET routes exist. Finish as soon as the headers are complete.
+            var start = Math.Max(0, bytes.Count - 3);
             bytes.AddRange(buffer.AsSpan(0, read).ToArray());
-            if (headerEnd < 0)
-            {
-                headerEnd = FindHeaderEnd(bytes);
-                if (headerEnd >= 0)
-                {
-                    var headerText = Encoding.UTF8.GetString(bytes.Take(headerEnd).ToArray());
-                    contentLength = ParseContentLength(headerText);
-                }
-            }
-
-            if (headerEnd >= 0 && bytes.Count >= headerEnd + 4 + contentLength)
-            {
-                break;
-            }
+            headerEnd = FindHeaderEnd(bytes, start);
+            if (headerEnd >= 0) break;
         }
 
-        if (headerEnd < 0)
-        {
-            return null;
-        }
-
+        if (headerEnd < 0) return null;
         var header = Encoding.UTF8.GetString(bytes.Take(headerEnd).ToArray());
         var lines = header.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+        if (lines.Length == 0) return null;
         var parts = lines[0].Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length < 2)
         {
@@ -189,13 +163,12 @@ public sealed class OverlayServer : IDisposable
         var rawPath = parts[1];
         var queryIndex = rawPath.IndexOf('?');
         var path = queryIndex >= 0 ? rawPath[..queryIndex] : rawPath;
-        var bodyBytes = bytes.Skip(headerEnd + 4).Take(contentLength).ToArray();
-        return new RequestData(parts[0].ToUpperInvariant(), path, Encoding.UTF8.GetString(bodyBytes));
+        return new RequestData(parts[0].ToUpperInvariant(), path);
     }
 
-    private static int FindHeaderEnd(IReadOnlyList<byte> bytes)
+    private static int FindHeaderEnd(IReadOnlyList<byte> bytes, int start)
     {
-        for (var index = 0; index <= bytes.Count - 4; index++)
+        for (var index = start; index <= bytes.Count - 4; index++)
         {
             if (bytes[index] == '\r'
                 && bytes[index + 1] == '\n'
@@ -209,68 +182,41 @@ public sealed class OverlayServer : IDisposable
         return -1;
     }
 
-    private static int ParseContentLength(string headerText)
-    {
-        foreach (var line in headerText.Split("\r\n"))
-        {
-            var separator = line.IndexOf(':');
-            if (separator <= 0)
-            {
-                continue;
-            }
-
-            var key = line[..separator].Trim();
-            var value = line[(separator + 1)..].Trim();
-            if (key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)
-                && int.TryParse(value, out var length))
-            {
-                return Math.Max(0, length);
-            }
-        }
-
-        return 0;
-    }
-
     private static async Task WriteResponseAsync(
         NetworkStream stream,
-        int statusCode,
-        string body,
-        string contentType,
+        ResponseData response,
         CancellationToken cancellationToken)
     {
-        var bodyBytes = Encoding.UTF8.GetBytes(body);
+        var statusCode = response.StatusCode;
         var statusText = statusCode switch
         {
             200 => "OK",
             400 => "Bad Request",
             404 => "Not Found",
-            429 => "Too Many Requests",
             _ => "Internal Server Error"
         };
         var header = string.Join("\r\n",
             $"HTTP/1.1 {statusCode} {statusText}",
-            $"Content-Type: {contentType}",
-            $"Content-Length: {bodyBytes.Length}",
-            "Cache-Control: no-store",
+            $"Content-Type: {response.ContentType}",
+            $"Content-Length: {response.Body.Length}",
+            $"Cache-Control: {response.CacheControl}",
             "Connection: close",
             "",
             "");
         var headerBytes = Encoding.ASCII.GetBytes(header);
         await stream.WriteAsync(headerBytes, cancellationToken);
-        await stream.WriteAsync(bodyBytes, cancellationToken);
+        await stream.WriteAsync(response.Body, cancellationToken);
     }
 
-    public void Dispose()
+    public void Dispose() => Stop();
+
+    private sealed record RequestData(string Method, string Path);
+    private sealed record ResponseData(int StatusCode, byte[] Body, string ContentType, string CacheControl = "no-store")
     {
-        Stop();
-        _cts?.Dispose();
-    }
+        public static ResponseData Html(string body) =>
+            new(200, Encoding.UTF8.GetBytes(body), "text/html; charset=utf-8");
 
-    private sealed record RequestData(string Method, string Path, string Body);
-    private sealed record ResponseData(int StatusCode, string Body, string ContentType)
-    {
-        public static ResponseData Html(string body) => new(200, body, "text/html; charset=utf-8");
-        public static ResponseData Json(int statusCode, string body) => new(statusCode, body, "application/json; charset=utf-8");
+        public static ResponseData Json(int statusCode, string body) =>
+            new(statusCode, Encoding.UTF8.GetBytes(body), "application/json; charset=utf-8");
     }
-
 }
